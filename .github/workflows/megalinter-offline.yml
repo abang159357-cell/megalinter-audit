@@ -114,7 +114,7 @@ jobs:
           data="$RUNNER_TEMP/mega-data"
           fixture="$RUNNER_TEMP/mega-fixture"
           out="$RUNNER_TEMP/mega-offline-output"
-          mkdir -p "$data"/{semgrep,trivy,grype,osv/osv-scalibr} "$fixture"
+          mkdir -p "$data"/{semgrep,trivy,grype,osv/osv-scanner} "$fixture"
           # Preserve the exact 14 ruleset identifiers used by MegaLinter v10.2.0
           # when REPOSITORY_SEMGREP_RULESETS_TYPE=security.
           for name in docker-compose expressjs github-actions headless-browser jwt kubernetes nginx nodejsscan owasp-top-ten phpcs-security-audit react security-audit sql-injection xss; do
@@ -136,12 +136,12 @@ jobs:
             esac
             [[ -z "${seen[$eco]:-}" ]] || continue
             seen[$eco]=1
-            mkdir -p "$data/osv/osv-scalibr/$eco"
+            mkdir -p "$data/osv/osv-scanner/$eco"
             curl --fail --location --retry 2 --connect-timeout 30 --max-time 900 \
               --proto '=https' --proto-redir '=https' \
               "https://osv-vulnerabilities.storage.googleapis.com/$eco/all.zip" \
-              -o "$data/osv/osv-scalibr/$eco/all.zip"
-            unzip -tq "$data/osv/osv-scalibr/$eco/all.zip"
+              -o "$data/osv/osv-scanner/$eco/all.zip"
+            unzip -tq "$data/osv/osv-scanner/$eco/all.zip"
           done
           [[ "${seen[npm]:-}" == 1 && "${seen[PyPI]:-}" == 1 ]]
           printf '%s\n' "${!seen[@]}" | LC_ALL=C sort > "$data/osv-ecosystems.txt"
@@ -158,6 +158,31 @@ jobs:
           # group 0 to write only the disposable data directory.
           sudo chgrp -R 0 "$data"
           chmod -R g+rwX "$data"
+
+          # OSV v2.3.8 uses <local-db-path>/osv-scanner/<ecosystem>/all.zip.
+          # Prove both fixture ecosystems work with the pinned binary before
+          # downloading the much larger Trivy and Grype databases.
+          osv_rc=0
+          docker run --rm --network none --pull never --user 0 \
+            --entrypoint /bin/sh --cap-drop ALL --security-opt no-new-privileges:true \
+            --mount "type=bind,source=$data,target=/offline,readonly" \
+            --mount "type=bind,source=$fixture,target=/fixture,readonly" \
+            -e OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=/offline/osv \
+            "$LOCAL_TAG" -ec '
+              osv-scanner --version >&2
+              test -r /offline/osv/osv-scanner/npm/all.zip
+              test -r /offline/osv/osv-scanner/PyPI/all.zip
+              exec osv-scanner scan source --offline --no-resolve --local-db-path=/offline/osv --recursive --format json /fixture
+            ' >"$data/osv-smoke.json" 2>"$data/osv-smoke.log" || osv_rc=$?
+          cat "$data/osv-smoke.log"
+          if [[ "$osv_rc" != 0 && "$osv_rc" != 1 ]]; then
+            echo "STOP: OSV scan failed (exit $osv_rc)"
+            exit 1
+          fi
+          grep -Fq 'Loaded npm local db from /offline/osv/osv-scanner/npm/all.zip' "$data/osv-smoke.log"
+          grep -Fq 'Loaded PyPI local db from /offline/osv/osv-scanner/PyPI/all.zip' "$data/osv-smoke.log"
+          jq -e '[.results[]?.packages[]? | select((.vulnerabilities // []) | length > 0) | .package.ecosystem] | (index("npm") != null and index("PyPI") != null)' "$data/osv-smoke.json" >/dev/null
+          echo 'OSV_OFFLINE_PREFLIGHT_OK' | tee -a "$GITHUB_STEP_SUMMARY"
 
           # Download only the public databases using the actual bundled executables.
           # This invocation has networking but no project, secrets, or Docker socket.
@@ -224,7 +249,6 @@ jobs:
           DEFAULT_WORKSPACE=/tmp/lint
           REPORT_OUTPUT_FOLDER=/reports
           OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=/offline/osv
-          OSV_SCALIBR_LOCAL_DB_CACHE_DIRECTORY=/offline/osv
           TRIVY_CACHE_DIR=/offline/trivy
           GRYPE_DB_CACHE_DIR=/offline/grype
           GRYPE_DB_AUTO_UPDATE=false
@@ -235,7 +259,7 @@ jobs:
           cp "$out/official-image.txt" "$data/official-image.txt"
           cp "$out/prepared-at.txt" "$data/prepared-at.txt"
 
-          # With networking disabled, test the four data-dependent tools using
+          # With networking disabled, test the remaining three data-dependent tools using
           # the synthetic fixture. These are not full MegaLinter end-to-end tests.
           docker run --rm --network none --pull never --user 0 \
             --entrypoint /bin/sh --cap-drop ALL --security-opt no-new-privileges:true \
@@ -247,9 +271,6 @@ jobs:
               trivy fs --offline-scan --skip-db-update --skip-java-db-update --skip-check-update --scanners vuln,misconfig,secret --exit-code 0 --format json /fixture >/offline/trivy-smoke.json
               grype db status >/offline/grype-db-status.txt
               grype dir:/fixture -o json >/offline/grype-smoke.json
-              rc=0
-              osv-scanner scan source --offline --no-resolve --local-db-path=/offline/osv --recursive --format json /fixture >/offline/osv-smoke.json || rc=$?
-              test "$rc" -eq 0 || test "$rc" -eq 1
               zizmor --help | grep -q -- "--offline"
             '
           sudo chown -R --no-dereference "$(id -u):$(id -g)" "$data"
