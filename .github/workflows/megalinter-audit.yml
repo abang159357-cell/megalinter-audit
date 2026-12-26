@@ -1,0 +1,148 @@
+name: MegaLinter Security Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout LangBot
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: abang159357-cell/LangBot
+          ref: 8305a4543a88831cb76376b8782497ee485a9d22
+          path: target
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Run official MegaLinter
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/reports"
+          printf '{}\n' > "$RUNNER_TEMP/audit.yml"
+
+          tools=REPOSITORY_SEMGREP,REPOSITORY_DEVSKIM,PYTHON_BANDIT,REPOSITORY_OSV_SCANNER,REPOSITORY_GRYPE,REPOSITORY_TRIVY,REPOSITORY_BETTERLEAKS,REPOSITORY_CHECKOV,REPOSITORY_SYFT,ACTION_ZIZMOR,DOCKERFILE_HADOLINT
+
+          printf '%s\n' "$tools" > "$RUNNER_TEMP/tools"
+
+          rc=0
+
+          docker run --rm \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -v "$GITHUB_WORKSPACE/target:/tmp/lint:ro" \
+            -v "$RUNNER_TEMP/audit.yml:/audit.yml:ro" \
+            -v "$RUNNER_TEMP/reports:/reports" \
+            -e MEGALINTER_CONFIG=/audit.yml \
+            -e DEFAULT_WORKSPACE=/tmp/lint \
+            -e REPORT_OUTPUT_FOLDER=/reports \
+            -e VALIDATE_ALL_CODEBASE=true \
+            -e APPLY_FIXES=none \
+            -e DISABLE_ERRORS=false \
+            -e FAIL_IF_MISSING_LINTER_IN_FLAVOR=true \
+            -e IGNORE_GITIGNORED_FILES=false \
+            -e ENABLE_LINTERS="$tools" \
+            -e REPOSITORY_SEMGREP_RULESETS_TYPE=security \
+            -e REPOSITORY_OSV_SCANNER_ARGUMENTS=--no-resolve \
+            -e REPOSITORY_CHECKOV_ARGUMENTS='--download-external-modules false --skip-download' \
+            -e PLUGINS='[]' \
+            -e PRE_COMMANDS='[]' \
+            -e POST_COMMANDS='[]' \
+            -e EMAIL_REPORTER=false \
+            -e FILEIO_REPORTER=false \
+            -e API_REPORTER=false \
+            -e GITHUB_COMMENT_REPORTER=false \
+            -e GITHUB_STATUS_REPORTER=false \
+            -e JSON_REPORTER=true \
+            -e SARIF_REPORTER=true \
+            -e LOG_LEVEL=WARNING \
+            ghcr.io/oxsecurity/megalinter@sha256:408913d5de428a7a8a82a6dc9693d54dd213c87b4feac997c9288803227a3820 \
+            > "$RUNNER_TEMP/megalinter.log" 2>&1 || rc=$?
+
+          printf '%s\n' "$rc" > "$RUNNER_TEMP/scan-exit"
+          echo "MegaLinter exit code: $rc"
+
+      - name: Encrypt official reports
+        if: always()
+        env:
+          AUDIT_REPORT_PASSWORD: ${{ secrets.AUDIT_REPORT_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -n "$AUDIT_REPORT_PASSWORD"
+          test -d "$RUNNER_TEMP/reports"
+          test -f "$RUNNER_TEMP/megalinter.log"
+
+          umask 077
+
+          tar -C "$RUNNER_TEMP" -czf - reports megalinter.log scan-exit |
+            gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 3 \
+              --symmetric \
+              --cipher-algo AES256 \
+              --output "$RUNNER_TEMP/audit.tar.gz.gpg" \
+              3<<<"$AUDIT_REPORT_PASSWORD"
+
+      - name: Save encrypted report
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: encrypted-audit
+          path: ${{ runner.temp }}/audit.tar.gz.gpg
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish numeric summary
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          report="$RUNNER_TEMP/reports/mega-linter-report.json"
+
+          test -s "$report" || {
+            echo 'REPORT_MISSING'
+            exit 1
+          }
+
+          jq -e --arg tools "$(cat "$RUNNER_TEMP/tools")" '
+            .linters as $actual |
+            ($tools | split(",")) |
+            map(. as $name |
+              ($actual | map(select(.name == $name)) | first) as $item |
+              {
+                name: $name,
+                status: (
+                  if $item == null then "NOT_RUN"
+                  elif ($item.status | IN("success","error","warning"))
+                  then $item.status
+                  else "UNKNOWN"
+                  end
+                ),
+                files_number: ($item.files_number | numbers // 0),
+                return_code: ($item.return_code | numbers // -1),
+                total_number_errors: ($item.total_number_errors | numbers // 0),
+                total_number_warnings: ($item.total_number_warnings | numbers // 0)
+              })
+          ' "$report" 2>/dev/null
+
+          jq -e --arg tools "$(cat "$RUNNER_TEMP/tools")" '
+            [.linters[].name] as $actual |
+            ($tools | split(",")) |
+            all(. as $n | $actual | index($n) != null)
+          ' "$report" >/dev/null 2>&1 || {
+            echo 'SCANNERS_MISSING'
+            exit 1
+          }
+
+          exit "$(cat "$RUNNER_TEMP/scan-exit")"
