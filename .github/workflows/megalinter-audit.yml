@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/reports"
+          sudo install -d -o "$(id -u)" -g 0 -m 0770 "$RUNNER_TEMP/reports"
           printf '{}\n' > "$RUNNER_TEMP/audit.yml"
 
           tools=REPOSITORY_SEMGREP,REPOSITORY_DEVSKIM,PYTHON_BANDIT,REPOSITORY_OSV_SCANNER,REPOSITORY_GRYPE,REPOSITORY_TRIVY,REPOSITORY_BETTERLEAKS,REPOSITORY_CHECKOV,REPOSITORY_SYFT,ACTION_ZIZMOR,DOCKERFILE_HADOLINT
