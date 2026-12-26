@@ -203,7 +203,7 @@ jobs:
           REPOSITORY_SEMGREP_RULESETS:
             - /offline/semgrep
           REPOSITORY_SEMGREP_ARGUMENTS: "--metrics=off --disable-version-check"
-          REPOSITORY_OSV_SCANNER_ARGUMENTS: "--offline --no-resolve"
+          REPOSITORY_OSV_SCANNER_ARGUMENTS: "--offline --no-resolve --local-db-path=/offline/osv"
           REPOSITORY_TRIVY_ARGUMENTS: "--offline-scan --skip-db-update --skip-java-db-update --skip-check-update"
           REPOSITORY_CHECKOV_ARGUMENTS: "--download-external-modules false --skip-download"
           ACTION_ZIZMOR_ARGUMENTS: "--offline"
@@ -224,6 +224,7 @@ jobs:
           DEFAULT_WORKSPACE=/tmp/lint
           REPORT_OUTPUT_FOLDER=/reports
           OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=/offline/osv
+          OSV_SCALIBR_LOCAL_DB_CACHE_DIRECTORY=/offline/osv
           TRIVY_CACHE_DIR=/offline/trivy
           GRYPE_DB_CACHE_DIR=/offline/grype
           GRYPE_DB_AUTO_UPDATE=false
@@ -247,7 +248,7 @@ jobs:
               grype db status >/offline/grype-db-status.txt
               grype dir:/fixture -o json >/offline/grype-smoke.json
               rc=0
-              osv-scanner scan source --offline --no-resolve --recursive --format json /fixture >/offline/osv-smoke.json || rc=$?
+              osv-scanner scan source --offline --no-resolve --local-db-path=/offline/osv --recursive --format json /fixture >/offline/osv-smoke.json || rc=$?
               test "$rc" -eq 0 || test "$rc" -eq 1
               zizmor --help | grep -q -- "--offline"
             '
