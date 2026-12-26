@@ -53,6 +53,7 @@ jobs:
             -e IGNORE_GITIGNORED_FILES=false \
             -e ENABLE_LINTERS="$tools" \
             -e REPOSITORY_SEMGREP_RULESETS_TYPE=security \
+            -e REPOSITORY_SEMGREP_ARGUMENTS=--metrics=off \
             -e REPOSITORY_OSV_SCANNER_ARGUMENTS=--no-resolve \
             -e REPOSITORY_CHECKOV_ARGUMENTS='--download-external-modules false --skip-download' \
             -e PLUGINS='[]' \
@@ -71,6 +72,9 @@ jobs:
 
           printf '%s\n' "$rc" > "$RUNNER_TEMP/scan-exit"
           echo "MegaLinter exit code: $rc"
+
+          sudo chown -R --no-dereference "$(id -u):$(id -g)" "$RUNNER_TEMP/reports"
+          chmod -R u+rX "$RUNNER_TEMP/reports"
 
       - name: Encrypt official reports
         if: always()
@@ -109,6 +113,7 @@ jobs:
           set -euo pipefail
 
           report="$RUNNER_TEMP/reports/mega-linter-report.json"
+          summary="$RUNNER_TEMP/numeric-summary.json"
 
           test -s "$report" || {
             echo 'REPORT_MISSING'
@@ -119,29 +124,42 @@ jobs:
             .linters as $actual |
             ($tools | split(",")) |
             map(. as $name |
-              ($actual | map(select(.name == $name)) | first) as $item |
+              ($actual | map(select(.name == $name))) as $matches |
+              ($matches | first) as $item |
               {
                 name: $name,
                 status: (
-                  if $item == null then "NOT_RUN"
+                  if ($matches | length) == 0 then "NOT_RUN"
+                  elif ($matches | length) != 1 then "UNKNOWN"
+                  elif ($item.elapsed_time_s | type) != "number" then "UNKNOWN"
+                  elif $item.elapsed_time_s <= 0 then "NOT_RUN"
                   elif ($item.status | IN("success","error","warning"))
-                  then $item.status
+                  then ($item.status | ascii_upcase)
                   else "UNKNOWN"
                   end
                 ),
-                files_number: ($item.files_number | numbers // 0),
-                return_code: ($item.return_code | numbers // -1),
-                total_number_errors: ($item.total_number_errors | numbers // 0),
-                total_number_warnings: ($item.total_number_warnings | numbers // 0)
+                files_number: ($item.files_number | numbers // null),
+                return_code: ($item.return_code | numbers // null),
+                total_number_errors: ($item.total_number_errors | numbers // null),
+                total_number_warnings: ($item.total_number_warnings | numbers // null),
+                elapsed_time_s: ($item.elapsed_time_s | numbers // null)
               })
-          ' "$report" 2>/dev/null
+          ' "$report" > "$summary" 2>/dev/null || {
+            echo 'SUMMARY_PARSE_FAILED'
+            exit 1
+          }
 
-          jq -e --arg tools "$(cat "$RUNNER_TEMP/tools")" '
-            [.linters[].name] as $actual |
-            ($tools | split(",")) |
-            all(. as $n | $actual | index($n) != null)
-          ' "$report" >/dev/null 2>&1 || {
-            echo 'SCANNERS_MISSING'
+          cat "$summary"
+
+          jq -e '
+            all(.[];
+              (.status | IN("SUCCESS","ERROR","WARNING")) and
+              ([.files_number, .return_code, .total_number_errors,
+                .total_number_warnings, .elapsed_time_s] |
+                all(type == "number" and . >= 0))
+            )
+          ' "$summary" >/dev/null 2>&1 || {
+            echo 'SCANNERS_INCOMPLETE_OR_UNKNOWN'
             exit 1
           }
 
