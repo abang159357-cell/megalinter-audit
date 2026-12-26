@@ -11,10 +11,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Inspect official image manifest
+      - name: Verify pinned image
         shell: bash
         run: |
           set -euo pipefail
-          image=ghcr.io/oxsecurity/megalinter:v10.2.0
-          docker buildx imagetools inspect "$image"
-          docker buildx imagetools inspect --raw "$image" | jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | {digest, platform}'
+
+          image=ghcr.io/oxsecurity/megalinter
+          digest=sha256:408913d5de428a7a8a82a6dc9693d54dd213c87b4feac997c9288803227a3820
+
+          actual=$(docker buildx imagetools inspect "$image:v10.2.0" --format '{{json .Manifest}}' | jq -er '.digest')
+
+          if [[ "$actual" != "$digest" ]]; then
+            echo "FAIL: Image digest mismatch"
+            exit 1
+          fi
+
+          echo "PASS: Image digest verified"
+          echo "$actual"
+
+          docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}' |
+            jq -e 'select(.os == "linux" and .architecture == "amd64") | {os, architecture}'
+
+          echo "PASS: Linux AMD64 verified"
