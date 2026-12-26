@@ -1,0 +1,209 @@
+name: LMD Malware Audit
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'scan = scan a public repo; offline_bundle = export scanner only'
+        type: choice
+        options: [scan, offline_bundle]
+        default: scan
+      repository_url:
+        description: 'Public GitHub repository URL'
+        type: string
+        default: 'https://github.com/abang159357-cell/LangBot'
+      commit_sha:
+        description: 'Optional full commit SHA (empty = default branch HEAD)'
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  lmd:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Prepare official LMD in a disposable Linux image
+        shell: bash
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/lmd-build"
+          mkdir -p "$build"
+          cat > "$build/Dockerfile" <<'DOCKERFILE'
+          ARG BASE_IMAGE=ubuntu:24.04
+          FROM ${BASE_IMAGE}
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              bash ca-certificates curl wget clamav clamav-freshclam yara jq \
+              file gawk procps psmisc util-linux findutils coreutils tar gzip iproute2 \
+              && rm -rf /var/lib/apt/lists/*
+          RUN mkdir -p /opt/lmd-release && \
+              curl --fail --location --retry 2 --proto '=https' \
+                https://github.com/rfxn/linux-malware-detect/releases/download/v2.0.1/maldet-2.0.1.tar.gz \
+                -o /tmp/maldet.tar.gz && \
+              echo '26674c72208a4c32ae4ed8770a2b5c036b35c0894a4812450df11c5a53d7d8e5  /tmp/maldet.tar.gz' | sha256sum -c - && \
+              tar -xzf /tmp/maldet.tar.gz -C /opt/lmd-release --strip-components=1 && \
+              cd /opt/lmd-release && test -f install.sh && bash install.sh && \
+              test -x /usr/local/sbin/maldet && rm /tmp/maldet.tar.gz
+          RUN set -e; c=/usr/local/maldetect/conf.maldet; \
+              sed -i -E 's/^(autoupdate_version|autoupdate_signatures|sigup_interval|quarantine_hits|quarantine_clean|quarantine_suspend_user|quarantine_on_error|email_alert|email_panel_user_alerts|slack_alert|telegram_alert|discord_alert|scan_ignore_root|scan_clamd_remote)="[^"]*"/\1="0"/' "$c"; \
+              sed -i 's/^scan_tmpdir_paths=.*/scan_tmpdir_paths=""/; s/^scan_max_depth=.*/scan_max_depth="128"/; s/^scan_min_filesize=.*/scan_min_filesize="0"/; s/^scan_max_filesize=.*/scan_max_filesize="512M"/; s/^scan_workers=.*/scan_workers="2"/' "$c"; \
+              for key in autoupdate_version autoupdate_signatures quarantine_hits quarantine_clean quarantine_suspend_user quarantine_on_error scan_ignore_root scan_clamd_remote; do grep -qx "$key=\"0\"" "$c"; done; \
+              grep -qx 'scan_tmpdir_paths=""' "$c"; \
+              maldet --update; \
+              test -s /usr/local/maldetect/sigs/md5v2.dat; \
+              test -s /usr/local/maldetect/sigs/hex.dat; \
+              test -s /usr/local/maldetect/sigs/rfxn.yara; \
+              freshclam --stdout; \
+              clamscan --no-summary /etc/hostname; \
+              maldet --version; yara --version; clamscan --version
+          COPY scan-lmd /usr/local/bin/scan-lmd
+          RUN chmod 0755 /usr/local/bin/scan-lmd
+          ENTRYPOINT ["/usr/local/bin/scan-lmd"]
+          DOCKERFILE
+          cat > "$build/scan-lmd" <<'SCAN'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mode="${1:-native}"
+          case "$mode" in
+            native) opts='scan_clamscan=0,scan_yara=1,scan_yara_scope=all,scan_hashtype=both'; expected=native ;;
+            clamav) opts='scan_clamscan=1,scan_yara=0'; expected=clamav ;;
+            *) echo 'Unsupported scan mode' >&2; exit 1 ;;
+          esac
+          test -d /target
+          rc=0
+          maldet -co "$opts" -a /target >/tmp/scan.log 2>&1 || rc=$?
+          cat /tmp/scan.log >&2
+          if grep -Eiq 'clamscan returned (an|a fatal) error|required signature file not found|yara.*(timed out|failed|error)|file list.*was terminated' /tmp/scan.log; then
+            rc=1
+          fi
+          maldet --json-report newest >/tmp/report.json
+          jq -e --arg engine "$expected" '
+            (.scanner.version | sub("^v";"")) == "2.0.1" and
+            .scanner.engine == $engine and
+            (.reports[0].completed_epoch | type == "number") and
+            (.reports[0].total_files | type == "number" and . > 0) and
+            (.reports[0].total_hits | type == "number" and . >= 0) and
+            .reports[0].quarantine_enabled == false and
+            .reports[0].total_quarantined == 0
+          ' /tmp/report.json >/dev/null
+          cat /tmp/report.json
+          hits=$(jq -r '.reports[0].total_hits' /tmp/report.json)
+          if [[ "$rc" == 0 && "$hits" == 0 ]]; then exit 0; fi
+          if [[ "$rc" == 2 && "$hits" -gt 0 ]]; then exit 2; fi
+          exit 1
+          SCAN
+          docker pull --platform linux/amd64 ubuntu:24.04
+          base=$(docker image inspect --format '{{index .RepoDigests 0}}' ubuntu:24.04)
+          docker build --platform linux/amd64 --build-arg BASE_IMAGE="$base" -t lmd-audit:2.0.1 "$build"
+          mkdir -p "$RUNNER_TEMP/lmd-metadata"
+          docker image inspect --format '{{.Id}}' lmd-audit:2.0.1 > "$RUNNER_TEMP/lmd-metadata/image.id"
+          printf '%s\n' "$base" > "$RUNNER_TEMP/lmd-metadata/base-image.txt"
+          date -u +%FT%TZ > "$RUNNER_TEMP/lmd-metadata/prepared-at.txt"
+
+      - name: Get selected public repository
+        if: inputs.task == 'scan'
+        shell: bash
+        env:
+          REPO_URL: ${{ inputs.repository_url }}
+          REQUESTED_SHA: ${{ inputs.commit_sha }}
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          set -euo pipefail
+          [[ "$REPO_URL" =~ ^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+/?$ ]] || {
+            echo 'Enter https://github.com/OWNER/REPO'
+            exit 1
+          }
+          [[ -z "$REQUESTED_SHA" || "$REQUESTED_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || exit 1
+          target="$RUNNER_TEMP/lmd-target"
+          git -c core.hooksPath=/dev/null clone --depth=1 --no-checkout --no-recurse-submodules "$REPO_URL" "$target"
+          if [[ -n "$REQUESTED_SHA" ]]; then
+            git -C "$target" fetch --depth=1 origin "$REQUESTED_SHA"
+            git -C "$target" -c core.hooksPath=/dev/null checkout --detach FETCH_HEAD
+            [[ "$(git -C "$target" rev-parse HEAD)" == "${REQUESTED_SHA,,}" ]]
+          else
+            git -C "$target" -c core.hooksPath=/dev/null checkout --detach HEAD
+          fi
+          mkdir -p "$RUNNER_TEMP/lmd-reports"
+          git -C "$target" rev-parse HEAD > "$RUNNER_TEMP/lmd-reports/commit.txt"
+          printf '%s\n' "$REPO_URL" > "$RUNNER_TEMP/lmd-reports/repository.txt"
+          rm -rf -- "$target/.git"
+          find "$target" -type f -printf '.' | wc -c > "$RUNNER_TEMP/lmd-reports/regular-files.txt"
+          find "$target" -type f -size +511M -printf '.' | wc -c > "$RUNNER_TEMP/lmd-reports/large-files-review.txt"
+
+      - name: Scan with native LMD and ClamAV modes
+        if: inputs.task == 'scan'
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/lmd-reports"
+          cp "$RUNNER_TEMP/lmd-metadata/"* "$report/"
+          for mode in native clamav; do
+            rc=0
+            docker run --rm --pull never --network none \
+              --cap-drop ALL --cap-add DAC_OVERRIDE \
+              --security-opt no-new-privileges:true \
+              --pids-limit 512 --cpus 2 --memory 6g \
+              --mount "type=bind,source=$RUNNER_TEMP/lmd-target,target=/target,readonly" \
+              lmd-audit:2.0.1 "$mode" >"$report/$mode.json" 2>"$RUNNER_TEMP/lmd-$mode.log" || rc=$?
+            printf '%s\n' "$rc" > "$report/$mode.exit-code.txt"
+            if jq -e '.reports[0].total_files > 0' "$report/$mode.json" >/dev/null 2>&1; then
+              echo "Mode: $mode"
+              jq '{files:.reports[0].total_files,hits:.reports[0].total_hits,quarantined:.reports[0].total_quarantined}' "$report/$mode.json"
+            else
+              echo "Mode: $mode — report missing or invalid"
+            fi
+            echo "Exit: $rc"
+            if grep -Eiq 'permission denied' "$RUNNER_TEMP/lmd-$mode.log"; then echo 'Permission error'; fi
+            if grep -Eiq 'clamscan returned (an|a fatal) error' "$RUNNER_TEMP/lmd-$mode.log"; then echo 'ClamAV engine error'; fi
+          done
+
+      - name: Save public-project reports
+        if: always() && inputs.task == 'scan'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lmd-audit-report
+          path: ${{ runner.temp }}/lmd-reports/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Evaluate scan statuses
+        if: inputs.task == 'scan'
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/lmd-reports"
+          findings=0
+          for mode in native clamav; do
+            rc=$(cat "$report/$mode.exit-code.txt")
+            case "$rc" in
+              0) echo "$mode: completed, no hits reported" ;;
+              2) echo "$mode: completed, malware signatures matched"; findings=1 ;;
+              *) echo "$mode: incomplete or failed (exit $rc)"; exit 1 ;;
+            esac
+          done
+          if ((findings)); then exit 1; fi
+          echo 'Completed; zero hits is not proof of safety.'
+
+      - name: Export scanner only for offline use
+        if: inputs.task == 'offline_bundle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lmd-offline"
+          mkdir -p "$out"
+          cp "$RUNNER_TEMP/lmd-metadata/"* "$out/"
+          docker save lmd-audit:2.0.1 | gzip -1 > "$out/lmd-audit-2.0.1.tar.gz"
+          (cd "$out" && sha256sum lmd-audit-2.0.1.tar.gz > SHA256SUMS)
+
+      - name: Save offline scanner bundle
+        if: inputs.task == 'offline_bundle'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lmd-offline-bundle
+          path: ${{ runner.temp }}/lmd-offline/
+          if-no-files-found: error
+          retention-days: 1
